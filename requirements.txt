@@ -1,0 +1,20 @@
+pyaudio==0.2.14
+pycryptodome==3.20.0
+pytest==8.3.3
+customtkinter==5.2.2
+
+# For the attacker console (hacker_app.py) on Laptop C only.
+# scapy also needs Npcap installed (https://npcap.com) and C run as Administrator.
+scapy==2.8.0
+pydivert==4.0.1
+
+# Advanced version only: local voice cloning for the cloned-voice clip
+# (voice_clone.py). Coqui XTTS v2 runs on the laptop - no cloud, no account, no
+# subscription. First run downloads the ~1.8 GB model once, then works offline.
+# Pulls in torch + numpy; we resample its 24 kHz output down to the project's 16 kHz.
+coqui-tts==0.24.3
+
+# Advanced version only: local speech-to-text for the attacker (transcribe.py).
+# Runs fully offline (no cloud/account); first run downloads a ~150 MB model once.
+# Reads the decrypted 16 kHz PCM .wav directly - no ffmpeg needed.
+faster-whisper==1.0.3
