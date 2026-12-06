@@ -1,0 +1,355 @@
+# app.py
+# The main program with a window (GUI) - ADVANCED version: a LIVE CALL.
+# The SAME app runs on Laptop A and Laptop B, so either side can call the other.
+#
+# Run:  python app.py            (or:  python app.py Alice   to show a name in the title)
+#
+# How a call works here:
+#   - Type the other laptop's IP and press "Call". Your microphone is streamed to
+#     them live (small encrypted frames) until you press "Hang up".
+#   - At the same time the app is always LISTENING: if someone calls YOU, it answers
+#     automatically and plays their voice live.
+#
+# SECURITY: this build is deliberately weak (one AES layer, no HMAC, a tiny RSA key)
+# so the attacker can win in the class demo. It is NOT a secure app.
+#
+# Threads: recording, sending, listening and playing all take time, so each runs in
+# a background thread. Those threads cannot touch the window directly, so they put
+# "events" in a queue and the window reads the queue every 100 ms.
+
+import os
+import sys
+import time
+import socket
+import threading
+import queue
+from tkinter import messagebox
+import customtkinter as ctk
+
+import config
+from audio import mic_frames, open_speaker, play_frame, close_speaker
+from network import start_call, send_frame, hang_up, listen_for_calls
+
+
+# ===================================================================
+# Shared data
+# ===================================================================
+events = queue.Queue()              # background threads put events here; the window reads them
+hangup_event = threading.Event()    # set this to stop the microphone (= hang up)
+in_call = False                     # True while WE are calling someone (caller side)
+call_start_time = 0                 # when our outgoing call started (for the timer)
+
+# The receiver's live speaker stream (opened when a call comes in, closed at the end).
+speaker = {"p": None, "stream": None}
+
+
+def get_my_ip():
+    # Find this laptop's IP address. Trick: "connect" a UDP socket to an outside
+    # address - no data is sent, but Windows picks the network card (and IP) to use.
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+    except OSError:
+        ip = "127.0.0.1"
+    finally:
+        s.close()
+    return ip
+
+
+def start_thread(job, args=()):
+    # Run a function in a background thread (daemon = closes with the window).
+    threading.Thread(target=job, args=args, daemon=True).start()
+
+
+def seconds_to_text(seconds):
+    # 75 -> "1:15"
+    seconds = int(seconds)
+    return str(seconds // 60) + ":" + str(seconds % 60).zfill(2)
+
+
+# ===================================================================
+# Functions handed to the background threads (they only queue events)
+# ===================================================================
+def log_from_thread(text):
+    events.put(("log", text))
+
+
+# ----- receiver callbacks (run in the listening thread) -----
+def on_call_start(caller_ip):
+    # Someone is calling us: open the speaker and tell the window.
+    speaker["p"], speaker["stream"] = open_speaker()
+    events.put(("incoming_start", caller_ip))
+
+
+def on_frame(audio_bytes):
+    # One live frame arrived and was decrypted - play it right away.
+    if speaker["stream"] is not None:
+        play_frame(speaker["stream"], audio_bytes)
+
+
+def on_call_end(caller_ip):
+    if speaker["stream"] is not None:
+        close_speaker(speaker["p"], speaker["stream"])
+        speaker["p"], speaker["stream"] = None, None
+    events.put(("incoming_end", caller_ip))
+
+
+# ===================================================================
+# Background jobs (each runs in its own thread)
+# ===================================================================
+def listening_job():
+    # Always wait for incoming calls.
+    try:
+        listen_for_calls(on_call_start, on_frame, on_call_end, log_from_thread)
+    except OSError as error:
+        # Usually means another program is already using the port.
+        events.put(("listen_failed", str(error)))
+
+
+def call_job(peer_ip):
+    # Our outgoing call: handshake, then stream the mic until "Hang up" is pressed.
+    hangup_event.clear()
+    try:
+        sock, aes_key = start_call(peer_ip, log_from_thread)
+        events.put(("call_started",))
+        for frame in mic_frames(hangup_event):     # yields until hangup_event is set
+            send_frame(sock, aes_key, frame)
+        hang_up(sock)
+    except Exception as error:
+        # e.g. wrong IP, no one listening, firewall blocking
+        events.put(("call_failed", str(error)))
+    events.put(("call_ended",))
+
+
+# ===================================================================
+# Button actions (run in the main window thread)
+# ===================================================================
+def on_call_click():
+    peer_ip = peer_ip_entry.get().strip()
+    if peer_ip == "":
+        messagebox.showwarning("Missing IP", "Type the IP address of the other laptop.")
+        return
+    call_button.configure(state="disabled", text="Connecting...")
+    start_thread(call_job, (peer_ip,))
+
+
+def on_hangup_click():
+    hangup_event.set()                             # stops mic_frames -> ends the call
+
+
+# ===================================================================
+# Window helpers
+# ===================================================================
+def add_to_log(text):
+    log_box.configure(state="normal")
+    log_box.insert("end", time.strftime("%H:%M:%S") + "   " + text + "\n")
+    log_box.see("end")
+    log_box.configure(state="disabled")
+
+
+def set_outgoing(text, color):
+    outgoing_label.configure(text=text, text_color=color)
+
+
+def set_incoming(text, color):
+    incoming_label.configure(text=text, text_color=color)
+
+
+# ===================================================================
+# Read events from the queue and update the window
+# ===================================================================
+def check_events():
+    global in_call, call_start_time
+
+    # Live timer while WE are in a call.
+    if in_call:
+        set_outgoing("●  In call   " + seconds_to_text(time.time() - call_start_time)
+                     + "   - streaming your mic. Press Hang up to end.", RED)
+
+    while not events.empty():
+        event = events.get()
+        kind = event[0]
+
+        if kind == "log":
+            add_to_log(event[1])
+
+        elif kind == "listen_failed":
+            add_to_log("Could not listen on port " + str(config.PORT) + ": " + event[1])
+            status_pill.configure(text="  ●  Offline  ", text_color="#fecaca", fg_color=RED_DARK)
+            messagebox.showerror("Cannot receive calls",
+                                 "Port " + str(config.PORT) + " is already used by another program.\n"
+                                 "Close the other copy of the app (or cli_receiver.py) and start again.")
+
+        elif kind == "call_started":
+            in_call = True
+            call_start_time = time.time()
+            call_button.configure(text="\U0001F4DE   In call")
+            hangup_button.configure(state="normal")
+
+        elif kind == "call_failed":
+            set_outgoing("✗  " + event[1], RED)
+            add_to_log("Call failed: " + event[1])
+
+        elif kind == "call_ended":
+            in_call = False
+            call_button.configure(state="normal", text="\U0001F4DE   Call")
+            hangup_button.configure(state="disabled")
+            set_outgoing("Call ended.", TEXT_MUTED)
+
+        elif kind == "incoming_start":
+            set_incoming("●  In call with " + event[1] + "   - playing their voice live", GREEN)
+            add_to_log("Incoming call from " + event[1])
+
+        elif kind == "incoming_end":
+            set_incoming("Waiting for calls...", TEXT_MUTED)
+            add_to_log("Incoming call from " + event[1] + " ended")
+
+    window.after(100, check_events)
+
+
+# ===================================================================
+# Colors and fonts (one place to change the whole look)
+# ===================================================================
+PAGE_BG    = "#0b1120"
+HEADER_BG  = "#111827"
+CARD_BG    = "#161f32"
+ROW_BG     = "#1e293b"
+BORDER     = "#27344d"
+TEXT       = "#e5e7eb"
+TEXT_MUTED = "#8b97ad"
+BLUE       = "#3b82f6"
+BLUE_HOVER = "#2563eb"
+GREEN      = "#22c55e"
+GREEN_HOVER = "#16a34a"
+RED        = "#ef4444"
+RED_HOVER  = "#dc2626"
+RED_DARK   = "#4c1d1d"
+AMBER      = "#f59e0b"
+
+ctk.set_appearance_mode("dark")
+
+
+# ===================================================================
+# Build the window
+# ===================================================================
+my_name = sys.argv[1] if len(sys.argv) >= 2 else ""
+title = "Live Voice Call (insecure demo)" + (" - " + my_name if my_name else "")
+
+window = ctk.CTk()
+window.title(title)
+window.geometry("1080x660")
+window.minsize(960, 600)
+window.configure(fg_color=PAGE_BG)
+
+FONT_TITLE      = ctk.CTkFont("Segoe UI", 20, "bold")
+FONT_CARD_TITLE = ctk.CTkFont("Segoe UI", 15, "bold")
+FONT_TEXT       = ctk.CTkFont("Segoe UI", 13)
+FONT_BOLD       = ctk.CTkFont("Segoe UI", 13, "bold")
+FONT_SMALL      = ctk.CTkFont("Segoe UI", 11)
+FONT_SMALL_BOLD = ctk.CTkFont("Segoe UI", 11, "bold")
+FONT_MONO       = ctk.CTkFont("Consolas", 12)
+
+
+def make_card(parent, title_text, hint_text):
+    card = ctk.CTkFrame(parent, fg_color=CARD_BG, corner_radius=14, border_width=1, border_color=BORDER)
+    ctk.CTkLabel(card, text=title_text, text_color=TEXT, font=FONT_CARD_TITLE,
+                 anchor="w").pack(fill="x", padx=20, pady=(14, 0))
+    ctk.CTkLabel(card, text=hint_text, text_color=TEXT_MUTED, font=FONT_SMALL,
+                 anchor="w").pack(fill="x", padx=20, pady=(0, 10))
+    return card
+
+
+def make_pill(parent, text, text_color, bg_color):
+    return ctk.CTkLabel(parent, text="  " + text + "  ", height=26, corner_radius=13,
+                        fg_color=bg_color, text_color=text_color, font=FONT_SMALL_BOLD)
+
+
+# ---- Header bar ----
+header = ctk.CTkFrame(window, fg_color=HEADER_BG, corner_radius=0, height=86)
+header.pack(fill="x")
+
+logo = ctk.CTkLabel(header, text="\U0001F4DE", width=50, height=50, corner_radius=12,
+                    fg_color=BLUE, text_color="white", font=ctk.CTkFont("Segoe UI Emoji", 22))
+logo.pack(side="left", padx=(24, 14), pady=18)
+
+title_box = ctk.CTkFrame(header, fg_color="transparent")
+title_box.pack(side="left")
+ctk.CTkLabel(title_box, text="Live Voice Call" + ("   ·   " + my_name if my_name else ""),
+             text_color="white", font=FONT_TITLE, anchor="w").pack(fill="x")
+# The pills now show the WEAK crypto this build uses (one layer, no HMAC, tiny RSA).
+layers_row = ctk.CTkFrame(title_box, fg_color="transparent")
+layers_row.pack(fill="x", pady=(4, 0))
+make_pill(layers_row, "AES-128", "#bfdbfe", "#1e3a5f").pack(side="left", padx=(0, 6))
+make_pill(layers_row, "NO HMAC", "#fecaca", RED_DARK).pack(side="left", padx=6)
+make_pill(layers_row, "RSA-256 (weak!)", "#fde68a", "#4a3410").pack(side="left", padx=6)
+
+# Right side: this laptop's address + a "listening" status badge
+status_pill = make_pill(header, "●  Listening", "#bbf7d0", "#14402a")
+status_pill.pack(side="right", padx=(6, 24))
+make_pill(header, "My IP  " + get_my_ip() + " : " + str(config.PORT), TEXT, ROW_BG).pack(side="right", padx=6)
+
+# ---- Body: two columns ----
+body = ctk.CTkFrame(window, fg_color="transparent")
+body.pack(fill="both", expand=True, padx=20, pady=20)
+body.grid_columnconfigure(0, weight=3)
+body.grid_columnconfigure(1, weight=2)
+body.grid_rowconfigure(0, weight=1)
+
+left_column = ctk.CTkFrame(body, fg_color="transparent")
+left_column.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+# ---- Card 1: make a call ----
+call_card = make_card(left_column, "Call the other laptop", "Type their IP and press Call - your mic streams live until you hang up")
+call_card.pack(fill="x")
+
+ctk.CTkLabel(call_card, text="Their IP address", text_color=TEXT_MUTED, font=FONT_SMALL_BOLD,
+             anchor="w").pack(fill="x", padx=20)
+peer_ip_entry = ctk.CTkEntry(call_card, placeholder_text="e.g. 192.168.1.20", height=38, corner_radius=8,
+                             fg_color=ROW_BG, border_color=BORDER, text_color=TEXT, font=FONT_TEXT)
+peer_ip_entry.pack(fill="x", padx=20, pady=(4, 12))
+
+outgoing_box = ctk.CTkFrame(call_card, fg_color=ROW_BG, corner_radius=8)
+outgoing_box.pack(fill="x", padx=20)
+outgoing_label = ctk.CTkLabel(outgoing_box, text="Not in a call", text_color=TEXT_MUTED,
+                              font=FONT_TEXT, anchor="w")
+outgoing_label.pack(fill="x", padx=14, pady=8)
+
+buttons_row = ctk.CTkFrame(call_card, fg_color="transparent")
+buttons_row.pack(fill="x", padx=20, pady=12)
+buttons_row.grid_columnconfigure(0, weight=3)
+buttons_row.grid_columnconfigure(1, weight=1)
+call_button = ctk.CTkButton(buttons_row, text="\U0001F4DE   Call", command=on_call_click,
+                            height=46, corner_radius=10, fg_color=GREEN, hover_color=GREEN_HOVER,
+                            text_color="white", font=ctk.CTkFont("Segoe UI", 15, "bold"))
+call_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+hangup_button = ctk.CTkButton(buttons_row, text="Hang up", command=on_hangup_click,
+                              height=46, corner_radius=10, fg_color=RED, hover_color=RED_HOVER,
+                              text_color="white", font=ctk.CTkFont("Segoe UI", 15, "bold"),
+                              text_color_disabled="#64748b")
+hangup_button.configure(state="disabled")
+hangup_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+# ---- Card 2: incoming call ----
+incoming_card = make_card(left_column, "Incoming call", "Calls to you are answered automatically and played live")
+incoming_card.pack(fill="both", expand=True, pady=(16, 0))
+incoming_label = ctk.CTkLabel(incoming_card, text="Waiting for calls...", text_color=TEXT_MUTED,
+                              font=FONT_TEXT, anchor="w")
+incoming_label.pack(fill="x", padx=20, pady=(0, 16))
+
+# A small "this build is insecure" reminder.
+make_pill(incoming_card, "DEMO BUILD - deliberately breakable, not secure", "#fde68a", "#4a3410").pack(
+    anchor="w", padx=20, pady=(0, 16))
+
+# ---- Card 3 (right column): activity log ----
+log_card = make_card(body, "Activity log", "Each step of the call and the encryption")
+log_card.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+log_box = ctk.CTkTextbox(log_card, font=FONT_MONO, fg_color="#070b14", text_color="#a7f3d0",
+                         corner_radius=8, border_width=1, border_color=BORDER, wrap="word")
+log_box.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+log_box.configure(state="disabled")
+
+# ---- Start ----
+start_thread(listening_job)      # wait for incoming calls right away
+window.after(100, check_events)  # start reading the event queue
+window.mainloop()
